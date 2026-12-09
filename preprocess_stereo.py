@@ -10,6 +10,9 @@ Stages (each reads the previous stage's file from data/<name>/):
 Usage (from the repo root):
     realsense_env\\Scripts\\python.exe preprocess_stereo.py tug2
     realsense_env\\Scripts\\python.exe preprocess_stereo.py tug2 --stages keypoints_3d calibration resample
+    realsense_env\\Scripts\\python.exe preprocess_stereo.py --folder D:\\munger\\realsense_validation_moved
+    realsense_env\\Scripts\\python.exe preprocess_stereo.py --folder p1
+    realsense_env\\Scripts\\python.exe preprocess_stereo.py --folder p1 --conditions tug_test slow_walking
 """
 
 import os
@@ -40,8 +43,7 @@ from Util.util import (
     labels_26,
 )
 
-# DATA_FOLDER = "data"
-DATA_FOLDER = r"C:\Users\munger\realsense_validation_data"
+DATA_FOLDER = r"D:\munger\realsense_validation_moved"
 
 # pose estimation settings
 DETECTOR = "yolo_nano"  # 'yolo_nano', 'yolo_m', 'yolo_l', 'yolo_x'
@@ -54,6 +56,29 @@ LABELS = labels_17  # labels_26, labels_17
 CALIBRATION_PATTERN = Pattern(height=6, width=4, square_size=0.15)
 
 STAGES = ["convert", "keypoints_2d", "keypoints_3d", "calibration", "resample"]
+
+# recording folders are named <condition>_<date>_<time>_<uuid>
+CONDITIONS = [
+    "preferred_walking",
+    "slow_walking",
+    "fast_walking",
+    "tandem_walking",
+    "tug_test",
+    "arising_chair",
+    "balancing_solid_ec",
+    "balancing_foam_ec",
+    "pull_test_4times",
+]
+# conditions processed with --folder unless --conditions is given
+DEFAULT_CONDITIONS = [
+    "preferred_walking",
+    "slow_walking",
+    "fast_walking",
+    "tug_test",
+    "balancing_solid_ec",
+    "balancing_foam_ec",
+    "pull_test_4times",
+]
 
 
 def get_path(recording_name: str, suffix: str) -> str:
@@ -101,7 +126,7 @@ def convert(recording_name: str):
     depth_scale = depth_sensor.get_depth_scale()
 
     # filters
-    threshold = rs.threshold_filter(min_dist=0.05, max_dist=7.0)
+    threshold = rs.threshold_filter(min_dist=0.05, max_dist=9.0)
     depth_to_disparity = rs.disparity_transform(True)
     spatial = rs.spatial_filter()
     spatial.set_option(rs.option.filter_magnitude, 2)
@@ -568,18 +593,66 @@ STAGE_FUNCTIONS = {
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Stereo preprocessing pipeline")
-    parser.add_argument("recording_names", nargs="+", help="e.g. tug2 (several can be given)")
+    recordings_group = parser.add_mutually_exclusive_group(required=True)
+    recordings_group.add_argument(
+        "recording_names", nargs="*", default=[], help="e.g. tug2 (several can be given)"
+    )
+    recordings_group.add_argument(
+        "--folder",
+        help="process every recording in this folder (a <name>/<name>.db3 subfolder each); "
+        "a bare name is looked up in DATA_FOLDER, an absolute path is used as is",
+    )
+    parser.add_argument(
+        "--conditions",
+        nargs="+",
+        choices=CONDITIONS,
+        default=DEFAULT_CONDITIONS,
+        help="with --folder, only process recordings of these conditions "
+        f"(default: {' '.join(DEFAULT_CONDITIONS)})",
+    )
     parser.add_argument(
         "--stages", nargs="+", choices=STAGES, default=STAGES, help="stages to run (default: all)"
     )
     args = parser.parse_args()
 
-    for recording_name in args.recording_names:
-        if not os.path.isdir(os.path.join(DATA_FOLDER, recording_name)):
-            raise FileNotFoundError(
-                f"Folder {os.path.join(DATA_FOLDER, recording_name)} does not exist"
-            )
-        for stage in STAGES:
-            if stage in args.stages:
-                print(f"\n=== {recording_name}: {stage} ===")
-                STAGE_FUNCTIONS[stage](recording_name)
+    if args.folder:
+        # the stage functions build every path from DATA_FOLDER, so point it at the given folder
+        DATA_FOLDER = os.path.join(DATA_FOLDER, args.folder)
+        if not os.path.isdir(DATA_FOLDER):
+            raise FileNotFoundError(f"Folder {DATA_FOLDER} does not exist")
+        recording_names = sorted(
+            entry.name
+            for entry in os.scandir(DATA_FOLDER)
+            if entry.is_dir()
+            and os.path.exists(get_path(entry.name, ".db3"))
+            and any(entry.name.startswith(condition + "_") for condition in args.conditions)
+        )
+        print(
+            f"found {len(recording_names)} recordings in {DATA_FOLDER} "
+            f"for conditions: {' '.join(args.conditions)}"
+        )
+    else:
+        recording_names = args.recording_names
+
+    # in bulk, one bad recording (e.g. no calibration image) must not stop the others
+    failed_recordings = {}
+    for recording_number, recording_name in enumerate(recording_names, start=1):
+        print(f"\n##### [{recording_number}/{len(recording_names)}] {recording_name} #####")
+        try:
+            if not os.path.isdir(os.path.join(DATA_FOLDER, recording_name)):
+                raise FileNotFoundError(
+                    f"Folder {os.path.join(DATA_FOLDER, recording_name)} does not exist"
+                )
+            for stage in STAGES:
+                if stage in args.stages:
+                    print(f"\n=== {recording_name}: {stage} ===")
+                    STAGE_FUNCTIONS[stage](recording_name)
+        except Exception as error:
+            print(f"FAILED {recording_name}: {type(error).__name__}: {error}")
+            failed_recordings[recording_name] = f"{type(error).__name__}: {error}"
+
+    print(f"\ndone: {len(recording_names) - len(failed_recordings)}/{len(recording_names)} succeeded")
+    for recording_name, error_message in failed_recordings.items():
+        print(f"  failed: {recording_name}: {error_message}")
+    if failed_recordings:
+        sys.exit(1)
