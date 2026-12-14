@@ -10,6 +10,7 @@ from Util.util import (
     get_segment_vectors,
     get_segment_borders,
     get_keypoint_position_mask,
+    detect_t_pose_end,
 )
 from typing import Literal
 
@@ -25,6 +26,7 @@ class GaitRecording:
         fps: sampling rate of the keypoints
         baseline_end: end (frame) of the baseline at the start of the recording, used by the turn
             detection
+        t_pose_end: frame where the T-pose at the start ends; no gait events are detected before it
         turn_signal: (frames,) normalized speed of the horizontal component of the shoulder vector,
             see get_keypoint_position_mask in util
         turn_mask: (frames,) bool, True while turning
@@ -50,6 +52,7 @@ class GaitRecording:
         self.labels = labels
         self.fps = fps
         self.baseline_end = round(baseline_duration * self.fps)  # baseline_duration in seconds
+        self.t_pose_end: int | None = None
         self.turn_signal: np.ndarray | None = None
         self.turn_mask: np.ndarray | None = None
         self.perspective: np.ndarray | None = None
@@ -75,8 +78,8 @@ class GaitRecording:
         min_turn_duration: float = 0.5,
     ):
         """
-        Full pipeline: turns and perspective -> speed threshold from the walking speed ->
-        gait events (outside the turns) ->
+        Full pipeline: T-pose end -> turns and perspective -> speed threshold from the walking
+        speed -> gait events (after the T-pose, outside the turns) ->
         gait cycles. Fills the result attributes.
 
         Args:
@@ -97,6 +100,13 @@ class GaitRecording:
         self.turn_threshold = turn_threshold
         self.min_turn_duration = min_turn_duration
 
+        self.t_pose_end, _, _ = detect_t_pose_end(
+            self.keypoints,
+            self.labels,
+            sampling_rate=self.fps,
+            baseline_end=self.baseline_end / self.fps,
+        )
+
         # turns, same as in the TUG: the horizontal component of the shoulder vector changes
         # fastest while turning
         shoulder_vector_horizontal = get_segment_vectors(
@@ -116,6 +126,10 @@ class GaitRecording:
         )
         self.turn_mask = ~straight_mask
 
+        # gait events only outside the turns and after the T-pose
+        event_mask = straight_mask.copy()
+        event_mask[: self.t_pose_end] = False
+
         # walking along the depth axis: the shoulder vector's horizontal component flips sign at each turn
         self.perspective = np.where(shoulder_vector_horizontal > 0, "front", "back")
 
@@ -128,7 +142,7 @@ class GaitRecording:
             max_stride_time=max_stride_time,
             min_swing_time=min_swing_time,
             min_stance_time=min_stance_time,
-            event_mask=straight_mask,
+            event_mask=event_mask,
         )
         self.gait_events = get_gait_events(
             self.keypoints,
@@ -137,7 +151,7 @@ class GaitRecording:
             speed_threshold=self.speed_threshold,
             min_swing_time=min_swing_time,
             min_stance_time=min_stance_time,
-            event_mask=straight_mask,
+            event_mask=event_mask,
         )
         # the shared detector only sets type, frame and side: add the walking context
         for event in self.gait_events:
@@ -234,6 +248,9 @@ class GaitRecording:
                     alpha=0.15,
                     label="turn" if turn_number == 0 else None,
                 )
+
+        for ax in axs:
+            ax.axvline(self.t_pose_end, color="k", alpha=0.5, linestyle="--", label="T-pose end")
 
         for ax in axs[:4]:
             ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), borderaxespad=0)

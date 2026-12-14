@@ -522,6 +522,53 @@ def get_keypoint_position_mask(
     return mask, position_normalized
 
 
+def detect_t_pose_end(
+    keypoints: np.ndarray,
+    labels: list[str],
+    sampling_rate: float,
+    baseline_end: float = 3,
+    min_state_length: float = 2,
+    threshold: float = 0.2,
+    max_percentile: int = 5,
+):
+    """
+    Detects the end of the T-pose at the start of a recording: the first frame where either wrist
+    leaves the raised position. Both wrists are expected to be raised during the baseline and to
+    move down afterwards.
+
+    Args:
+        keypoints: shape (n_frames, n_kpt, 3), in the shared frame (vertical axis is index 2)
+        labels: keypoint labels matching the second axis of keypoints
+        sampling_rate: sampling rate in Hz
+        baseline_end: end of the T-pose baseline in seconds
+        min_state_length: minimum length of a wrist state in seconds, shorter runs are flipped
+        threshold: normalized position below which a wrist counts as raised
+        max_percentile: percentile of the baseline difference used for normalization
+    Returns:
+        t_pose_end: frame index of the T-pose end
+        wrist_raised: dict side -> mask of the wrist being raised
+        wrist_position: dict side -> normalized vertical wrist position
+    """
+    wrist_raised = {}
+    wrist_position = {}
+    for side in ("left", "right"):
+        wrist_vertical = keypoints[:, labels.index(f"{side}_wrist"), 2]
+        wrist_raised[side], wrist_position[side] = get_keypoint_position_mask(
+            keypoint=wrist_vertical,
+            baseline_end=baseline_end * sampling_rate,
+            direction="down",
+            min_state_length=min_state_length * sampling_rate,
+            threshold=threshold,
+            max_percentile=max_percentile,
+        )
+
+    first_segment_ends = [
+        get_segment_borders(wrist_raised[side])[0][1] for side in ("left", "right")
+    ]
+    t_pose_end = int(np.min(first_segment_ends))
+    return t_pose_end, wrist_raised, wrist_position
+
+
 def filter_keypoints_median_butter(
     keypoints: np.ndarray,
     sampling_rate: float,

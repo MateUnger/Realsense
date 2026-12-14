@@ -10,6 +10,7 @@ from Util.util import (
     get_ground_contact_stages,
     get_gait_events,
     get_steps,
+    detect_t_pose_end,
 )
 
 
@@ -21,7 +22,7 @@ def get_axis_velocity(keypoint, axis=None, fps=100):
     return velocity
 
 
-def get_pull_onsets(velocity, fps=100, height=0.5, min_interval=1.5):
+def get_pull_onsets(velocity, fps=100, height=0.15, min_interval=1):
     """Peaks of the velocity along the pull axis and the zero crossings before them.
     height: minimum peak velocity (m/s); min_interval: minimum time between pulls (s).
     Returns peaks and left_bases (pull onsets) as sample indices; each left base is the sample
@@ -323,6 +324,9 @@ class Recording:
         keypoints: (frames, keypoints, 3) positions in meters; all frame numbers below index into it
         labels: keypoint labels
         fps: sampling rate of the keypoints
+        baseline_end: end (frame) of the T-pose baseline at the start of the recording
+        t_pose_end: frame where the T-pose at the start ends; no pulls or gait events are detected
+            before it
         pull_onsets: sample index of each pull onset
         pull_peaks: sample index of each pull's peak mid shoulder velocity
         gait_events: gait events of the whole recording
@@ -338,11 +342,14 @@ class Recording:
         keypoints: np.ndarray,
         labels: list[str],
         fps: float = 100,
+        baseline_duration: float = 3,
     ):
         self.system = system
         self.keypoints = keypoints
         self.labels = labels
         self.fps = fps
+        self.baseline_end = round(baseline_duration * self.fps)  # baseline_duration in seconds
+        self.t_pose_end: int | None = None
         self.pull_onsets: np.ndarray | None = None
         self.pull_peaks: np.ndarray | None = None
         self.gait_events: list[GaitEvent] = []
@@ -363,8 +370,9 @@ class Recording:
         min_step_length: float = 0.1,
     ):
         """
-        Full pipeline: pull onsets -> pull segments -> gait events -> steps -> each pull's baseline
-        and classified steps. Fills pull_onsets, gait_events, steps and pulls.
+        Full pipeline: T-pose end -> pull onsets (after the T-pose) -> pull segments -> gait events
+        (after the T-pose) -> steps -> each pull's baseline and classified steps. Fills t_pose_end,
+        pull_onsets, gait_events, steps and pulls.
 
         Args:
             pull_axis: axis of the mid shoulder velocity used to detect pulls (0 = depth)
@@ -379,10 +387,21 @@ class Recording:
         self.min_swing_time = min_swing_time
         self.min_stance_time = min_stance_time
 
-        shoulder_velocity = get_axis_velocity(
+        self.t_pose_end, _, _ = detect_t_pose_end(
+            self.keypoints,
+            self.labels,
+            sampling_rate=self.fps,
+            baseline_end=self.baseline_end / self.fps,
+        )
+        # NOTE: negative, depth coord shrinks with distance
+        shoulder_velocity = -get_axis_velocity(
             self.keypoints[:, self.labels.index("mid_shoulder"), :], pull_axis, self.fps
         )
-        self.pull_peaks, self.pull_onsets, _ = get_pull_onsets(shoulder_velocity, fps=self.fps)
+        pull_peaks, pull_onsets, _ = get_pull_onsets(shoulder_velocity, fps=self.fps)
+        # pulls only after the T-pose: lowering the arms also moves the shoulders
+        after_t_pose = pull_onsets >= self.t_pose_end
+        self.pull_peaks = pull_peaks[after_t_pose]
+        self.pull_onsets = pull_onsets[after_t_pose]
         self.pulls = segment_pulls(
             self.pull_onsets, len(self.keypoints), fps=self.fps, baseline_time=baseline_time
         )
@@ -390,6 +409,9 @@ class Recording:
         for pull, peak_frame in zip(self.pulls, self.pull_peaks):
             pull.set_pull_magnitude(shoulder_velocity, peak_frame)
 
+        # gait events only after the T-pose
+        event_mask = np.ones(len(self.keypoints), dtype=bool)
+        event_mask[: self.t_pose_end] = False
         self.gait_events = get_gait_events(
             self.keypoints,
             self.labels,
@@ -397,6 +419,7 @@ class Recording:
             speed_threshold=speed_threshold,
             min_swing_time=min_swing_time,
             min_stance_time=min_stance_time,
+            event_mask=event_mask,
         )
         self.steps = get_steps(
             self.gait_events, self.keypoints, self.labels, min_step_length=min_step_length
@@ -426,17 +449,19 @@ class Recording:
         step_colors = {"corrective": "tab:orange", "return": "tab:green"}
         frames = np.arange(len(self.keypoints))
 
-        fig, axs = plt.subplots(6, 1, figsize=(15, 9), sharex=True)
+        fig, axs = plt.subplots(6, 1, figsize=(15, 10), sharex=True)
         fig.suptitle(self.system)
 
         shoulder = self.keypoints[:, self.labels.index("mid_shoulder"), :]
         axs[0].set_title("mid shoulder position")
-        axis_labels = ["depth", "vertical", "horizontal"]
+        axis_labels = ["horizontal", "depth", "vertical"]
         for axis_index in range(3):
             axs[0].plot(frames, shoulder[:, axis_index], label=axis_labels[axis_index])
         axs[0].set_ylabel("m")
 
-        shoulder_velocity = get_axis_velocity(shoulder, self.pull_axis, self.fps)
+        shoulder_velocity = -get_axis_velocity(
+            shoulder, self.pull_axis, self.fps
+        )  # NOTE: negative, depth coord shrinks with distance
         axs[1].set_title(f"mid shoulder velocity along axis {self.pull_axis}")
         axs[1].plot(frames, shoulder_velocity, label="velocity")
         axs[1].axhline(0, color="gray", linestyle="--", linewidth=0.8)
@@ -509,6 +534,8 @@ class Recording:
                 ax.axvline(
                     pull.start, color="k", linestyle="--", alpha=0.4, label="pull segment border"
                 )
+            if self.t_pose_end is not None:
+                ax.axvline(self.t_pose_end, color="tab:red", linestyle="--", label="T-pose end")
             # one legend entry per label, outside the axes so it doesn't cover the data
             handles, labels = ax.get_legend_handles_labels()
             unique_entries = dict(zip(labels, handles))
@@ -534,4 +561,3 @@ class Recording:
 def get_trunk_vectors(keypoints: np.ndarray, labels: list[str]) -> np.ndarray:
     """trunk vector mid_hip -> mid_shoulder for every frame; (frames, 3)."""
     return keypoints[:, labels.index("mid_shoulder"), :] - keypoints[:, labels.index("mid_hip"), :]
-

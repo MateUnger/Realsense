@@ -6,25 +6,43 @@ Navigation:
     up / down     30 frames forward / back
 
 Usage (from the repo root):
+    realsense_env\\Scripts\\python.exe draw_keypoints.py          (pick a .npz file in a dialog)
     realsense_env\\Scripts\\python.exe draw_keypoints.py tug2
     realsense_env\\Scripts\\python.exe draw_keypoints.py tug2 --source qualisys
 """
 
 import os
 import argparse
+import tkinter as tk
+from tkinter import filedialog
 import matplotlib.pyplot as plt
 from Util.util import load_keypoints_and_labels
 
 parser = argparse.ArgumentParser(description="Interactive 3D keypoint viewer")
-parser.add_argument("recording_name", help="e.g. tug2")
+parser.add_argument("recording_name", nargs="?", help="e.g. tug2; leave out to pick a file in a dialog")
 parser.add_argument("--source", choices=["stereo", "qualisys"], default="stereo")
 args = parser.parse_args()
 
 DATA_FOLDER = r"C:\Users\munger\realsense_validation_data"
-recording_name = args.recording_name
-keypoints, labels = load_keypoints_and_labels(
-    filename=os.path.join(DATA_FOLDER, recording_name, f"{recording_name}_{args.source}.npz")
-)
+
+if args.recording_name is not None:
+    keypoints_filename = os.path.join(
+        DATA_FOLDER, args.recording_name, f"{args.recording_name}_{args.source}.npz"
+    )
+else:
+    root = tk.Tk()
+    root.withdraw()  # only the dialog, no empty main window
+    keypoints_filename = filedialog.askopenfilename(
+        title="Select keypoints file",
+        initialdir=DATA_FOLDER,
+        filetypes=[("Keypoints", "*.npz"), ("All files", "*.*")],
+    )
+    root.destroy()
+    if not keypoints_filename:
+        raise SystemExit("No file selected")
+
+file_title = os.path.splitext(os.path.basename(keypoints_filename))[0]
+keypoints, labels = load_keypoints_and_labels(filename=keypoints_filename)
 
 frame = 0
 
@@ -40,7 +58,7 @@ def update():
     # Plot all keypoints
     ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2], s=50, c="red")
 
-    ax.set_title(f"{recording_name} ({args.source})  Frame {frame + 1} / {len(keypoints)}")
+    ax.set_title(f"{file_title}  Frame {frame + 1} / {len(keypoints)}")
 
     ax.set_xlabel("X")
     ax.set_ylabel("Y")
