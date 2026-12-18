@@ -476,7 +476,7 @@ class Recording:
             axs[1].plot(
                 self.pull_peaks,
                 shoulder_velocity[self.pull_peaks],
-                "c*",
+                "r*",
                 markersize=4,
                 label="peak velocity",
             )
@@ -535,7 +535,7 @@ class Recording:
                     pull.start, color="k", linestyle="--", alpha=0.4, label="pull segment border"
                 )
             if self.t_pose_end is not None:
-                ax.axvline(self.t_pose_end, color="tab:red", linestyle="--", label="T-pose end")
+                ax.axvline(self.t_pose_end, color="k", linestyle="--", label="T-pose end")
             # one legend entry per label, outside the axes so it doesn't cover the data
             handles, labels = ax.get_legend_handles_labels()
             unique_entries = dict(zip(labels, handles))

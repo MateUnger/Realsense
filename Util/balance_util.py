@@ -11,6 +11,7 @@ from Util.util import (
     get_gait_events,
     get_steps,
     Step,
+    detect_t_pose_end,
 )
 
 
@@ -190,8 +191,7 @@ class BalanceRecording:
         keypoints: (frames, keypoints, 3) positions in meters
         labels: keypoint labels
         fps: sampling rate of the keypoints
-        eyes_open_baseline_duration: length (s) of the eyes open phase at the start of the
-            recording; the eyes closed phase lasts from its end to the end of the recording
+        t_pose_end: frame where the T-pose at the start ends, see detect_t_pose_end in util
         trunk_angles: (frames,) trunk angle (deg), see get_trunk_angles
         left_shoulder_angles, right_shoulder_angles, left_elbow_angles, right_elbow_angles:
             (frames,) arm angles (deg), see get_arm_angles
@@ -215,13 +215,12 @@ class BalanceRecording:
         keypoints: np.ndarray,
         labels: list[str],
         fps: float = 100,
-        eyes_open_baseline_duration: float = 3,
     ):
         self.system = system
         self.keypoints = keypoints
         self.labels = labels
         self.fps = fps
-        self.eyes_open_baseline_duration = eyes_open_baseline_duration
+        self.t_pose_end: int | None = None
         self.trunk_angles: np.ndarray | None = None
         self.left_shoulder_angles: np.ndarray | None = None
         self.right_shoulder_angles: np.ndarray | None = None
@@ -251,10 +250,11 @@ class BalanceRecording:
         min_swing_time: float = 0.2,
         min_stance_time: float = 0.2,
         min_step_length: float = 0.1,
+        t_pose_baseline_duration: float = 3,
     ):
         """
-        Full pipeline: trunk and arm angles, center of mass positions -> PSD -> spectral
-        parameters of each phase, and steps. Fills the result attributes.
+        Full pipeline: T-pose end, trunk and arm angles, center of mass positions -> PSD ->
+        spectral parameters of each phase, and steps. Fills the result attributes.
 
         Args:
             segment_duration: length (s) of the Welch segments of the PSD
@@ -263,8 +263,16 @@ class BalanceRecording:
             min_swing_time: swing periods shorter than this (s) are treated as ground contact
             min_stance_time: stance periods shorter than this (s) are treated as swing
             min_step_length: steps shorter than this (m) are dropped as shuffles
+            t_pose_baseline_duration: length (s) of the start of the recording where both wrists
+                are expected to be raised, see detect_t_pose_end
         """
-        eyes_open_end = round(self.eyes_open_baseline_duration * self.fps)
+        self.t_pose_end, _, _ = detect_t_pose_end(
+            self.keypoints,
+            self.labels,
+            sampling_rate=self.fps,
+            baseline_end=t_pose_baseline_duration,
+        )
+        eyes_open_end = round(self.t_pose_end + self.fps * 4)
 
         self.trunk_angles = get_trunk_angles(self.keypoints, self.labels, eyes_open_end)
         (
@@ -326,7 +334,8 @@ class BalanceRecording:
         """
         Trunk angle, shoulder angles, elbow angles, and both ankle speeds with the steps shaded
         (left steps in the upper half of the panel, right steps in the lower half). The dashed
-        line marks the end of the eyes open phase. Call analyze() first.
+        lines mark the end of the eyes open phase (faint) and the end of the T-pose. Call
+        analyze() first.
 
         Returns:
             the figure
@@ -374,9 +383,11 @@ class BalanceRecording:
             )
         axs[3].set_ylabel("m/s")
 
-        eyes_open_end = round(self.eyes_open_baseline_duration * self.fps)
+        eyes_open_end = round(self.t_pose_end + self.fps * 4)
         for ax in axs:
             ax.axvline(eyes_open_end, color="k", linestyle="--", alpha=0.4, label="eyes closed")
+            if self.t_pose_end is not None:
+                ax.axvline(self.t_pose_end, color="k", linestyle="--", label="T-pose end")
             # one legend entry per label, outside the axes so it doesn't cover the data
             handles, labels = ax.get_legend_handles_labels()
             unique_entries = dict(zip(labels, handles))
@@ -396,8 +407,8 @@ class BalanceRecording:
         """
         Statokinesigram (anterior-posterior vs medio-lateral center of mass position) of both
         phases, and stabilogram (medio-lateral and anterior-posterior position over time). Each
-        phase is centered on its own mean. The dashed line marks the end of the eyes open phase.
-        Call analyze() first.
+        phase is centered on its own mean. In the stabilogram the dashed lines mark the end of the
+        eyes open phase (faint) and the end of the T-pose. Call analyze() first.
 
         Returns:
             the figure
@@ -445,6 +456,8 @@ class BalanceRecording:
             )
         axs[1].axhline(0, color="k", linestyle="--", alpha=0.4)
         axs[1].axvline(eyes_open_end, color="k", linestyle="--", alpha=0.4, label="eyes closed")
+        if self.t_pose_end is not None:
+            axs[1].axvline(self.t_pose_end, color="k", linestyle="--", label="T-pose end")
         axs[1].set_xlabel("frame")
         axs[1].set_ylabel("m")
 
@@ -458,6 +471,6 @@ class BalanceRecording:
     def __repr__(self):
         return (
             f"BalanceRecording(system={self.system!r}, frames={len(self.keypoints)}, "
-            f"fps={self.fps}, eyes_open_baseline_duration={self.eyes_open_baseline_duration}, "
+            f"fps={self.fps} "
             f"steps={len(self.steps)})"
         )

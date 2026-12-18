@@ -12,6 +12,7 @@ from Util.util import (
     get_keypoint_position_mask,
     GaitCycle,
     get_gait_cycles,
+    detect_t_pose_end,
 )
 
 
@@ -335,12 +336,13 @@ MIN_STANCE_TIME = 0.3  # seconds
 
 
 class TimedUpAndGoRecording:
-    def __init__(self, system, keypoints, labels, fps=100, baseline_duration=3):
+    def __init__(self, system, keypoints, labels, fps=100):
         self.system = system
         self.keypoints = keypoints
         self.labels = labels
         self.fps = fps
-        self.baseline_end = int(baseline_duration * self.fps)  # baseline_duration in seconds
+        # frame where the T-pose at the start ends, see detect_t_pose_end in util
+        self.t_pose_end: int | None = None
         self.sit_mask = None
         self.stand_mask = None
         self.turn_mask = None
@@ -349,27 +351,35 @@ class TimedUpAndGoRecording:
         # ANKLE_THR * mean stride velocity of the initial gait cycles
         self.step_speed_threshold = np.nan
         self.gait_cycles: list[GaitCycle] = []
-        self.tugs: list[TimedUpAndGo] = []
+        # one TUG trial per recording, None if it could not be found
+        self.tug: TimedUpAndGo | None = None
 
-    def segment_tugs(self):
+    def analyze(self):
+        self.t_pose_end, _, _ = detect_t_pose_end(
+            self.keypoints,
+            self.labels,
+            sampling_rate=self.fps,
+            baseline_end=2,
+        )
+        self.baseline_end = int(self.t_pose_end + 1 * self.fps)  # baseline_duration in seconds
         # hips
         hip_vertical = self.keypoints[:, self.labels.index("mid_hip"), 2]
         hip_down, _ = get_keypoint_position_mask(
             hip_vertical,
-            self.baseline_end,
+            self.t_pose_end,
             "down",
             MIN_SIT_STAND_DURATION * self.fps,
             HIP_DOWN_THR,
             95,
         )
         hip_up, hip_vertical = get_keypoint_position_mask(
-            hip_vertical, self.baseline_end, "up", MIN_SIT_STAND_DURATION * self.fps, HIP_UP_THR, 95
+            hip_vertical, self.t_pose_end, "up", MIN_SIT_STAND_DURATION * self.fps, HIP_UP_THR, 95
         )
         # shoulders
         shoulder_vertical = self.keypoints[:, self.labels.index("mid_shoulder"), 2]
         shoulder_up, shoulder_vertical = get_keypoint_position_mask(
             shoulder_vertical,
-            self.baseline_end,
+            self.t_pose_end,
             "up",
             MIN_SIT_STAND_DURATION * self.fps,
             SHOULDER_UP_THR,
@@ -379,7 +389,7 @@ class TimedUpAndGoRecording:
         self.trunk_angles, upright_mask = get_trunk_angle_and_movement_mask(
             self.keypoints,
             self.labels,
-            self.baseline_end,
+            self.t_pose_end,
             TRUNK_ANGLE_THR,
             MIN_LEAN_TIME * self.fps,
         )
@@ -396,7 +406,7 @@ class TimedUpAndGoRecording:
         )
         straight_mask, shoulder_horizontal_velocity = get_keypoint_position_mask(
             shoulder_horizontal_velocity,
-            self.baseline_end,
+            self.t_pose_end,
             "side",
             MIN_TURN_DURATION * self.fps,
             TURN_THR,
@@ -408,13 +418,11 @@ class TimedUpAndGoRecording:
         self.stand_mask = hip_up & shoulder_up  # hips up and shoulders up
         self.turn_mask = ~straight_mask  # shoulders in line (horizontal)
 
-        segment_borders = get_segment_borders(self.sit_mask)
-        self.tugs = [
-            TimedUpAndGo(start=current_segment_start, end=next_segment_start)
-            for (current_segment_start, _), (next_segment_start, _) in zip(
-                segment_borders, segment_borders[1:]
-            )
-        ]
+        # one trial per recording: from the first sitting period (before the TUG) to the
+        # start of the last one (after the TUG); shorter breaks in sitting in between are ignored
+        sitting_segments = get_segment_borders(self.sit_mask)
+        if len(sitting_segments) >= 2:
+            self.tug = TimedUpAndGo(start=sitting_segments[0][0], end=sitting_segments[-1][0])
         self.step_speed_threshold = estimate_speed_threshold(
             self.keypoints,
             self.labels,
@@ -441,21 +449,21 @@ class TimedUpAndGoRecording:
         self.gait_cycles = get_gait_cycles(
             self.gait_events, self.keypoints, self.labels, self.fps, MAX_STRIDE_TIME
         )
-        for tug in self.tugs:
-            tug.set_sit_stand_phases(self.sit_mask, self.stand_mask, self.fps)
-            tug.set_trunk_bending(self.trunk_angles, self.fps)
-            tug.set_shoulder_velocity(self.keypoints, self.labels, self.fps)
-            tug.set_turn_phases(self.turn_mask, self.fps)
-            tug.set_turn_steps(self.gait_events)
-            tug.set_walking_phases(self.fps)
-            tug.set_walking_parameters(self.gait_events, self.gait_cycles, self.trunk_angles)
+        if self.tug is not None:
+            self.tug.set_sit_stand_phases(self.sit_mask, self.stand_mask, self.fps)
+            self.tug.set_trunk_bending(self.trunk_angles, self.fps)
+            self.tug.set_shoulder_velocity(self.keypoints, self.labels, self.fps)
+            self.tug.set_turn_phases(self.turn_mask, self.fps)
+            self.tug.set_turn_steps(self.gait_events)
+            self.tug.set_walking_phases(self.fps)
+            self.tug.set_walking_parameters(self.gait_events, self.gait_cycles, self.trunk_angles)
 
     def plot(self):
         """
         Whole recording: mid_shoulder position, trunk bending angle, trunk angular velocity,
-        mid_shoulder speed and ankle speeds with the step speed threshold. Dashed
-        lines mark the start of each TUG; the standing up, sitting down and turning phases are
-        shaded. Call segment_tugs() first.
+        mid_shoulder speed and ankle speeds with the step speed threshold. A dashed
+        line marks the start of the TUG; the standing up, sitting down and turning phases are
+        shaded. Call analyze() first.
 
         Returns:
             the figure
@@ -517,23 +525,27 @@ class TimedUpAndGoRecording:
             ankle_legend_handles[ankle_ax] = list(ankle_ax.get_lines())
         axs[5].set_xlabel("frame")
 
-        for tug_number, tug in enumerate(self.tugs):
+        if self.t_pose_end is not None:
+            for ax in axs:
+                ax.axvline(self.t_pose_end, color="k", alpha=0.5, linestyle=":", label="T-pose end")
+
+        tug = self.tug
+        if tug is not None:
             for ax in axs:
                 ax.axvline(
                     tug.start,
                     color="k",
                     linestyle="--",
                     linewidth=1,
-                    label="tug start" if tug_number == 0 else None,
+                    label="tug start",
                 )
-                # label the phases only once, so the legend has one entry each
                 if tug.stand_up_start is not None:
                     ax.axvspan(
                         tug.stand_up_start,
                         tug.stand_up_end,
                         color=phase_colors["stand up"],
                         alpha=0.25,
-                        label="stand up" if tug_number == 0 else None,
+                        label="stand up",
                     )
                 if tug.sit_down_start is not None:
                     ax.axvspan(
@@ -541,7 +553,7 @@ class TimedUpAndGoRecording:
                         tug.sit_down_end,
                         color=phase_colors["sit down"],
                         alpha=0.25,
-                        label="sit down" if tug_number == 0 else None,
+                        label="sit down",
                     )
                 if tug.turn_start is not None:
                     ax.axvspan(
@@ -549,7 +561,7 @@ class TimedUpAndGoRecording:
                         tug.turn_end,
                         color=phase_colors["turn"],
                         alpha=0.25,
-                        label="turn" if tug_number == 0 else None,
+                        label="turn",
                     )
                 if tug.turn_to_sit_start is not None:
                     ax.axvspan(
@@ -557,7 +569,7 @@ class TimedUpAndGoRecording:
                         tug.turn_to_sit_end,
                         color=phase_colors["turn to sit"],
                         alpha=0.25,
-                        label="turn to sit" if tug_number == 0 else None,
+                        label="turn to sit",
                     )
 
         axs[0].legend(loc="upper left", bbox_to_anchor=(1.01, 1), borderaxespad=0)
