@@ -2,6 +2,7 @@ import os
 import time
 import json
 import cv2
+import ezc3d
 import numpy as np
 import importlib
 from typing import Literal
@@ -1161,6 +1162,78 @@ def get_qualisys_keypoints(filename: str) -> tuple[np.ndarray, list]:
     labels.append("mid_shoulder")
     labels.append("mid_hip")
     labels.append("center_of_mass")
+
+    return keypoints, labels
+
+
+def convert_c3d_to_numpy(filename: str, label_name_conversion: dict) -> tuple[np.ndarray, list]:
+    """
+    Read marker trajectories from a .c3d file and rename the markers.
+    Only markers in label_name_conversion are kept, so unlabeled markers are left out too.
+    Coordinates stay in the unit of the file.
+
+    Args:
+        filename: path to the .c3d file
+        label_name_conversion: marker names in the file mapped to the new label names
+
+    Returns:
+        keypoints: np.array of keypoint data (frames, markers, dims), missing samples are NaN
+        labels: new keypoint labels as list
+    """
+    c3d_data = ezc3d.c3d(filename)
+    point_parameters = c3d_data["parameters"]["POINT"]
+
+    marker_names = point_parameters["LABELS"]["value"]
+    units = point_parameters["UNITS"]["value"][0]
+    sampling_rate = float(point_parameters["RATE"]["value"][0])
+
+    # points are (x y z 1, markers, frames) -> (frames, markers, dims)
+    keypoints = c3d_data["data"]["points"][:3].transpose(2, 1, 0)
+
+    kept_marker_indices = [
+        marker_index
+        for marker_index, marker_name in enumerate(marker_names)
+        if marker_name in label_name_conversion
+    ]
+    keypoints = keypoints[:, kept_marker_indices]
+    labels = [
+        label_name_conversion[marker_names[marker_index]] for marker_index in kept_marker_indices
+    ]
+
+    print(f"keypoints: {keypoints.shape}, {sampling_rate} Hz, unit: {units}")
+    print(f"labels: {labels}")
+
+    return keypoints, labels
+
+
+def add_mid_keypoints(keypoints: np.ndarray, labels: list) -> tuple[np.ndarray, list]:
+    """
+    Add mid_shoulder, mid_hip and center_of_mass, calculated as in get_qualisys_keypoints.
+    They are NaN in frames where one of the shoulder / hip markers they need is missing.
+
+    Args:
+        keypoints: np.array of keypoint data (frames, markers, dims)
+        labels: keypoint labels, must contain left/right_shoulder and left/right_hip
+
+    Returns:
+        keypoints: keypoints with the three new keypoints at the end
+        labels: labels with the three new labels at the end
+    """
+    left_shoulder = keypoints[:, labels.index("left_shoulder")]
+    right_shoulder = keypoints[:, labels.index("right_shoulder")]
+    mid_shoulder = np.mean((left_shoulder, right_shoulder), axis=0)
+
+    left_hip = keypoints[:, labels.index("left_hip")]
+    right_hip = keypoints[:, labels.index("right_hip")]
+    mid_hip = np.mean((left_hip, right_hip), axis=0)
+
+    # com_fraction of the way from mid_hip to mid_shoulder
+    com_fraction = 0.15
+    center_of_mass = mid_hip + com_fraction * (mid_shoulder - mid_hip)
+
+    new_keypoints = np.stack((mid_shoulder, mid_hip, center_of_mass), axis=1)
+    keypoints = np.concatenate((keypoints, new_keypoints), axis=1)
+    labels = labels + ["mid_shoulder", "mid_hip", "center_of_mass"]
 
     return keypoints, labels
 

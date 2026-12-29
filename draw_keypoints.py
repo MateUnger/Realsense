@@ -19,7 +19,9 @@ import matplotlib.pyplot as plt
 from Util.util import load_keypoints_and_labels
 
 parser = argparse.ArgumentParser(description="Interactive 3D keypoint viewer")
-parser.add_argument("recording_name", nargs="?", help="e.g. tug2; leave out to pick a file in a dialog")
+parser.add_argument(
+    "recording_name", nargs="?", help="e.g. tug2; leave out to pick a file in a dialog"
+)
 parser.add_argument("--source", choices=["stereo", "qualisys"], default="stereo")
 args = parser.parse_args()
 

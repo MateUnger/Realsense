@@ -6,6 +6,7 @@ cycler==0.12.1
 debugpy==1.8.21
 decorator==5.3.1
 executing==2.2.1
+ezc3d==1.7.3
 filterpy==1.4.5
 flatbuffers==25.12.19
 fonttools==4.63.0
