@@ -5,7 +5,7 @@ Stages (each reads the previous stage's file from data/<name>/):
     keypoints_2d _color.mp4 -> _keypoints_2d.npy
     keypoints_3d _keypoints_2d.npy + _depth.mkv -> _keypoints_3d.npy
     calibration  calibration_image_high_res.png (or _low_res.png) +_keypoints_3d.npy -> _keypoints_3d_global.npy
-    resample     _keypoints_3d_global.npy -> filter, resample to 100 Hz, axis swap -> _stereo.npz
+    resample     _keypoints_3d_global.npy + _keypoints_3d.npy (depth check) -> filter, resample to 100 Hz, axis swap -> _stereo.npz
 
 Usage (from the repo root):
     realsense_env\\Scripts\\python.exe preprocess_stereo.py tug2
@@ -33,6 +33,7 @@ from Util.util import (
     sample_depth_patch,
     get_image_points,
     Pattern,
+    reject_background_depth,
     filter_keypoints_stereo,
     get_frame_times,
     resample_keypoints_to_rate,
@@ -559,10 +560,20 @@ def resample(recording_name: str):
     filename_timestamps = get_path(recording_name, "_timestamps_color.bin")
     filename_metadata = get_path(recording_name, "_metadata.json")
     filename_keypoints_3d_global = get_path(recording_name, "_keypoints_3d_global.npy")
+    filename_keypoints_3d = get_path(recording_name, "_keypoints_3d.npy")
     filename_stereo_keypoints = get_path(recording_name, "_stereo.npz")
-    check_files_exist([filename_timestamps, filename_metadata, filename_keypoints_3d_global])
+    check_files_exist(
+        [
+            filename_timestamps,
+            filename_metadata,
+            filename_keypoints_3d_global,
+            filename_keypoints_3d,
+        ]
+    )
 
     keypoints_3d_global = np.load(filename_keypoints_3d_global)
+    # distance from the camera, only available in the camera frame
+    camera_depth = np.load(filename_keypoints_3d)[:, :, 2]
     labels = LABELS
     if len(labels) != keypoints_3d_global.shape[1]:
         raise ValueError(
@@ -570,8 +581,11 @@ def resample(recording_name: str):
             "use the label list of the pose model that produced the 2D keypoints"
         )
     frames, times, fps = get_frame_times(filename_timestamps, n_frames=len(keypoints_3d_global))
+    keypoints_3d_cleaned = reject_background_depth(
+        keypoints_3d_global[frames], camera_depth[frames]
+    )
     keypoints_3d_filtered = filter_keypoints_stereo(
-        keypoints_3d_global[frames], sampling_rate=fps, cutoffs=(3, 3, 5)
+        keypoints_3d_cleaned, sampling_rate=fps, cutoffs=(3, 3, 5)
     )
     keypoints_3d_resampled, _ = resample_keypoints_to_rate(keypoints_3d_filtered, times, 100)
     keypoints_3d_axis_swap = stereo_to_qualisys_axes(keypoints_3d_resampled)

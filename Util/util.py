@@ -533,41 +533,50 @@ def detect_t_pose_end(
     max_percentile: int = 5,
 ):
     """
-    Detects the end of the T-pose at the start of a recording: the first frame where either wrist
-    leaves the raised position. Both wrists are expected to be raised during the baseline and to
-    move down afterwards.
+    Detects the end of the T-pose at the start of a recording: the first frame where either arm
+    leaves the raised position. An arm counts as raised while its wrist or its elbow is raised, so
+    noise in one of the two does not end the T-pose early. Both arms are expected to be raised
+    during the baseline and to move down afterwards. Missing samples are disregarded: the keypoint
+    keeps its last valid height.
 
     Args:
         keypoints: shape (n_frames, n_kpt, 3), in the shared frame (vertical axis is index 2)
         labels: keypoint labels matching the second axis of keypoints
         sampling_rate: sampling rate in Hz
         baseline_end: end of the T-pose baseline in seconds
-        min_state_length: minimum length of a wrist state in seconds, shorter runs are flipped
-        threshold: normalized position below which a wrist counts as raised
+        min_state_length: minimum length of a keypoint state in seconds, shorter runs are flipped
+        threshold: normalized position below which a wrist or elbow counts as raised
         max_percentile: percentile of the baseline difference used for normalization
     Returns:
         t_pose_end: frame index of the T-pose end
-        wrist_raised: dict side -> mask of the wrist being raised
-        wrist_position: dict side -> normalized vertical wrist position
+        arm_raised: dict side -> mask of the wrist or the elbow being raised
+        joint_position: dict label (e.g. "left_wrist") -> normalized vertical position
     """
-    wrist_raised = {}
-    wrist_position = {}
+    arm_raised = {}
+    joint_position = {}
     for side in ("left", "right"):
-        wrist_vertical = keypoints[:, labels.index(f"{side}_wrist"), 2]
-        wrist_raised[side], wrist_position[side] = get_keypoint_position_mask(
-            keypoint=wrist_vertical,
-            baseline_end=baseline_end * sampling_rate,
-            direction="down",
-            min_state_length=min_state_length * sampling_rate,
-            threshold=threshold,
-            max_percentile=max_percentile,
-        )
+        joint_raised = {}
+        for joint in ("wrist", "elbow"):
+            label = f"{side}_{joint}"
+            joint_vertical = keypoints[:, labels.index(label), 2]
+            # disregard missing samples: hold the last valid height (the first one at the start),
+            # since NaN would count as not raised
+            joint_vertical = pd.Series(joint_vertical).ffill().bfill().to_numpy()
+            joint_raised[joint], joint_position[label] = get_keypoint_position_mask(
+                keypoint=joint_vertical,
+                baseline_end=baseline_end * sampling_rate,
+                direction="down",
+                min_state_length=min_state_length * sampling_rate,
+                threshold=threshold,
+                max_percentile=max_percentile,
+            )
+        arm_raised[side] = joint_raised["wrist"] | joint_raised["elbow"]
 
     first_segment_ends = [
-        get_segment_borders(wrist_raised[side])[0][1] for side in ("left", "right")
+        get_segment_borders(arm_raised[side])[0][1] for side in ("left", "right")
     ]
     t_pose_end = int(np.min(first_segment_ends))
-    return t_pose_end, wrist_raised, wrist_position
+    return t_pose_end, arm_raised, joint_position
 
 
 def filter_keypoints_median_butter(
@@ -623,6 +632,27 @@ def filter_keypoints_median_butter(
             else:
                 keypoints_filtered[start:end, kpt, dim] = np.nan  # too short for filtering
     return keypoints_filtered
+
+
+def reject_background_depth(
+    keypoints: np.ndarray, camera_depth: np.ndarray, max_distance: float = 1.5
+) -> np.ndarray:
+    """
+    Replace keypoints whose depth is too far from the rest of the body with NaN. Removes keypoints
+    that got the depth of the background, which the Hampel filter keeps if they are isolated
+    between gaps.
+
+    Args:
+        keypoints: shape (n_frames, n_kpt, 3), in any frame
+        camera_depth: shape (n_frames, n_kpt), distance from the camera in m (z in the camera frame)
+        max_distance: largest allowed distance (m) from the median depth of all keypoints in the frame
+    Returns:
+        keypoints with the background keypoints set to NaN
+    """
+    body_depth = np.nanmedian(camera_depth, axis=1, keepdims=True)
+    cleaned = keypoints.astype(float, copy=True)
+    cleaned[np.abs(camera_depth - body_depth) > max_distance] = np.nan
+    return cleaned
 
 
 def reject_outliers_hampel(
